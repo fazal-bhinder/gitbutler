@@ -3,6 +3,7 @@ use but_testsupport::{invoke_bash_at_dir, isolated_app_data_dir};
 use gix::notify::WorktreeChanges;
 
 use super::*;
+use crate::Request;
 
 #[test]
 fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Result<()> {
@@ -15,19 +16,34 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
         let main = tmp.path().join("main");
         let ctx = Context::open(&main)?;
         let (out, mut events) = mpsc::unbounded_channel();
-        let (mut monitor, mut state) = prepare(&ctx, out)?;
+        let repo = ctx.repo.get()?;
+        let mut state = State::new(&repo, out)?;
+        let mut monitor = FileMonitor::new_with_sentinel(
+            &repo,
+            Default::default(),
+            |_| Ok(Default::default()),
+            active_worktree_filter,
+            false,
+        )?;
 
         let outcome = |changes| Outcome {
             changes,
             ..Default::default()
         };
-        let sentinel_change = monitor.options().additional_paths[0].changes.clone();
+        let sentinel_change = monitor.repository.options().additional_paths[0]
+            .changes
+            .clone();
         invoke_bash_at_dir("git worktree add ../linked", &main);
         fs::write(&state.sentinel, "external process")?;
-        state.publish(&mut monitor, outcome(sentinel_change.clone()));
-        let registration = monitor.layout().common_dir.join("worktrees/linked");
+        monitor.service(Some(Request::ReconcileSubscriptions));
+        state.publish(&monitor.repository, outcome(sentinel_change.clone()));
+        let registration = monitor
+            .repository
+            .layout()
+            .common_dir
+            .join("worktrees/linked");
         assert_eq!(
-            monitor.options().worktree_filter.as_deref(),
+            monitor.repository.options().worktree_filter.as_deref(),
             Some([registration].as_slice())
         );
         assert!(matches!(
@@ -43,7 +59,7 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
             &main,
         );
         state.publish(
-            &mut monitor,
+            &monitor.repository,
             outcome(Changes {
                 references: true,
                 ..Default::default()
@@ -57,9 +73,10 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
 
         ctx.set_worktree_archived("linked".into(), true)?;
         but_project_handle::write_refresh_sentinel(&ctx.project_data_dir);
-        state.publish(&mut monitor, outcome(sentinel_change));
+        monitor.service(Some(Request::ReconcileSubscriptions));
+        state.publish(&monitor.repository, outcome(sentinel_change));
         assert_eq!(
-            monitor.options().worktree_filter.as_deref(),
+            monitor.repository.options().worktree_filter.as_deref(),
             Some([].as_slice())
         );
         assert!(
@@ -81,7 +98,9 @@ fn linked_checkout_events_use_the_registration_and_invalidation_scope() -> Resul
         let main = tmp.path().join("main");
         let ctx = Context::open(&main)?;
         let (out, mut events) = mpsc::unbounded_channel();
-        let (mut monitor, mut state) = prepare(&ctx, out)?;
+        let repo = ctx.repo.get()?;
+        let monitor = repo.monitor(Default::default())?;
+        let mut state = State::new(&repo, out)?;
         let mut publish = |kind| {
             let outcome = Outcome {
                 other_worktrees: vec![WorktreeChanges {
@@ -92,7 +111,7 @@ fn linked_checkout_events_use_the_registration_and_invalidation_scope() -> Resul
                 }],
                 ..Default::default()
             };
-            state.publish(&mut monitor, outcome);
+            state.publish(&monitor, outcome);
         };
         for kind in [
             WorktreeChange::Added,

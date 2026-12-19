@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 but-ctx.workspace = true
+but-db.workspace = true
 but-project-handle.workspace = true
 gix = { workspace = true, features = ["async-notify", "status-monitor"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
@@ -15,6 +16,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 but-testsupport.workspace = true
+gix-testtools.workspace = true
 tempfile.workspace = true
 
 [lints]

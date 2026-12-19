@@ -131,7 +131,7 @@ impl Store {
         }
     }
 
-    /// Load the projects whose watchers saw changes, a burst at a time.
+    /// Coalesce available watcher events and reload affected projects.
     pub(super) fn reload_on_change(
         mut changed: mpsc::UnboundedReceiver<Change>,
         cx: &mut Context<Self>,
@@ -835,9 +835,9 @@ impl Store {
         if entry.workspace.is_none() {
             cx.notify();
         }
+        // A failed load may already have consumed coverage for any checkout. Rebuild
+        // from the current snapshots before reusing rows from the workspace again.
         let (shown, kept) = match entry.workspace.as_deref() {
-            // A failed status read may also have interrupted a graph load. The monitor's
-            // checkout-only retry must finish that load before clearing the error.
             Some(shown) if reload.full || entry.error.is_some() => {
                 (None, backend::Kept::refresh_all(shown))
             }

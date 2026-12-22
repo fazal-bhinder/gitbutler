@@ -425,34 +425,17 @@ fn repository_options(
         paths.sort();
         paths.dedup();
     }
-    let full = Changes {
-        references: true,
-        layout: true,
-        ..Changes::default()
-    };
     Ok(gix::notify::Options {
         all_worktrees: true,
         worktree_filter,
-        additional_paths: vec![
-            InvalidationPath {
-                path: but_project_handle::gitbutler_storage_path(repo)?.join(sentinel),
-                changes: Changes {
-                    references: sentinel_references,
-                    ..full.clone()
-                },
+        additional_paths: vec![InvalidationPath {
+            path: but_project_handle::gitbutler_storage_path(repo)?.join(sentinel),
+            changes: Changes {
+                references: sentinel_references,
+                layout: true,
+                ..Changes::default()
             },
-            InvalidationPath {
-                path: repo.git_dir().join("GB_FLUSH"),
-                changes: full,
-            },
-            InvalidationPath {
-                path: repo.git_dir().join("logs/HEAD"),
-                changes: Changes {
-                    references: true,
-                    ..Changes::default()
-                },
-            },
-        ],
+        }],
         ..options
     })
 }

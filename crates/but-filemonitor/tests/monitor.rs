@@ -205,12 +205,6 @@ async fn files_refresh_sentinel_and_idle_shutdown() -> Result<()> {
         })
         .await?;
 
-        std::fs::write(repo.git_dir().join("GB_FLUSH"), "flush")?;
-        expect_outcome(&mut events, |outcome| {
-            outcome.changes.references && outcome.changes.layout
-        })
-        .await?;
-
         drop(stop);
         tokio::time::timeout(Duration::from_secs(10), task).await???;
         assert!(
@@ -461,12 +455,7 @@ async fn full_status_refresh_preserves_watches_without_spurious_invalidations() 
         outcome.changes.references && outcome.changes.layout
     })
     .await?;
-    settle(&mut events).await;
-    std::fs::write(repo.git_dir().join("GB_FLUSH"), "after rescan")?;
-    expect_outcome(&mut events, |outcome| {
-        outcome.changes.references && outcome.changes.layout
-    })
-    .await?;
+
     drop(control);
     tokio::time::timeout(Duration::from_secs(10), task).await???;
     assert!(
@@ -543,7 +532,8 @@ async fn subscription_selection_retries_without_filesystem_activity() -> Result<
 }
 
 #[tokio::test]
-async fn reflog_changes_refresh_references_without_relisting_worktrees() -> Result<()> {
+async fn ref_changes_without_reflogs_refresh_references_without_relisting_worktrees() -> Result<()>
+{
     let tmp = tempfile::tempdir()?;
     let repo = repository(tmp.path())?;
     let (control, mut events, task) = start(&repo)?;
@@ -553,11 +543,14 @@ async fn reflog_changes_refresh_references_without_relisting_worktrees() -> Resu
     .await?;
     settle(&mut events).await;
 
-    std::fs::write(repo.git_dir().join("logs/HEAD"), "only the reflog changed")?;
+    git(
+        tmp.path(),
+        &["-c", "core.logAllRefUpdates=false", "branch", "other"],
+    );
     let outcome = expect_outcome(&mut events, |outcome| outcome.changes.references).await?;
     assert!(
         !outcome.changes.layout,
-        "a reflog edit refreshes references without relisting worktrees"
+        "a branch update refreshes references without relisting worktrees"
     );
     drop(control);
     tokio::time::timeout(Duration::from_secs(10), task).await???;
@@ -685,7 +678,9 @@ async fn primary_recovery_keeps_servicing_and_reacquires_open_pane_status() -> R
         "the open pane keeps its new clean baseline without resending demand"
     );
     settle(&mut events).await;
-    std::fs::write(moved.join("GB_FLUSH"), "refresh")?;
+    let storage = but_project_handle::gitbutler_storage_path(&reopened)?;
+    std::fs::create_dir_all(&storage)?;
+    std::fs::write(storage.join("REFRESH"), "another-process")?;
     expect_outcome(&mut events, |outcome| {
         outcome.changes.references && outcome.changes.layout
     })

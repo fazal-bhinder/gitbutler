@@ -8,8 +8,9 @@ use std::{
 
 use anyhow::Result;
 use bstr::ByteSlice as _;
-use but_filemonitor::{CheckoutId, Request, StatusRefresh, StatusResult, active_worktree_filter};
+use but_filemonitor::{Request, StatusResult, active_worktree_filter};
 use gix::notify::{Changes, Outcome, Scope, WorktreeChange, WorktreeCoverage, plumbing::PathKind};
+use gix::status::monitor::{CheckoutId, RefreshMode};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Checkout, Project, open, runtime};
@@ -86,8 +87,8 @@ impl StatusRequests {
             Some(changes) => changes
                 .get(checkout)
                 .cloned()
-                .map_or(StatusRefresh::Pending, StatusRefresh::Scoped),
-            None => StatusRefresh::Full,
+                .map_or(RefreshMode::Pending, RefreshMode::Scoped),
+            None => RefreshMode::Full,
         };
         let checkout = CheckoutId::from(checkout);
         let (response, reply) = oneshot::channel();
@@ -191,7 +192,7 @@ impl From<&Checkout> for CheckoutId {
     fn from(checkout: &Checkout) -> Self {
         match checkout {
             Checkout::Main => Self::Primary,
-            Checkout::Linked(name) => Self::Linked(name.clone()),
+            Checkout::Linked(name) => Self::Other(Some(name.clone())),
         }
     }
 }
@@ -199,8 +200,8 @@ impl From<&Checkout> for CheckoutId {
 impl From<CheckoutId> for Checkout {
     fn from(checkout: CheckoutId) -> Self {
         match checkout {
-            CheckoutId::Primary => Self::Main,
-            CheckoutId::Linked(name) => Self::Linked(name),
+            CheckoutId::Primary | CheckoutId::Other(None) => Self::Main,
+            CheckoutId::Other(Some(name)) => Self::Linked(name),
         }
     }
 }
@@ -438,7 +439,10 @@ mod tests {
             ),
             "reconcile the worktree selection before requesting snapshots"
         );
-        for checkout in [CheckoutId::Primary, CheckoutId::Linked("linked".into())] {
+        for checkout in [
+            CheckoutId::Primary,
+            CheckoutId::Other(Some("linked".into())),
+        ] {
             let Request::Snapshot {
                 checkout: received_checkout,
                 refresh,
@@ -452,7 +456,7 @@ mod tests {
                 "request each selected checkout"
             );
             assert!(
-                matches!(refresh, StatusRefresh::Full),
+                matches!(refresh, RefreshMode::Full),
                 "an explicit reload invalidates each snapshot"
             );
         }
@@ -488,7 +492,7 @@ mod tests {
                 received.try_recv().unwrap(),
                 but_filemonitor::Request::Snapshot {
                     checkout: CheckoutId::Primary,
-                    refresh: StatusRefresh::Pending,
+                    refresh: RefreshMode::Pending,
                     ..
                 }
             ),
@@ -498,8 +502,8 @@ mod tests {
             matches!(
                 received.try_recv().unwrap(),
                 but_filemonitor::Request::Snapshot {
-                    checkout: CheckoutId::Linked(id),
-                    refresh: StatusRefresh::Scoped(changes),
+                    checkout: CheckoutId::Other(Some(id)),
+                    refresh: RefreshMode::Scoped(changes),
                     ..
                 } if id == "linked" && changes.index && changes.worktree.is_none()
             ),

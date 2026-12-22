@@ -2,7 +2,7 @@
 #![deny(unsafe_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -12,10 +12,7 @@ use gix::{
     notify::{
         Changes, InvalidationId, InvalidationPath, Outcome, RepositoryMonitor, plumbing::WatchPool,
     },
-    status::{
-        WorktreeStatusHandle,
-        monitor::{Options, Refresh},
-    },
+    status::monitor::{CheckoutId, Options, Refresh, RefreshMode, Subscriptions},
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -25,15 +22,6 @@ pub use events::{Checkout, Event, FileMonitorHandle, GitChanges, spawn};
 
 /// GitButler metadata or the selection of active worktrees may have changed.
 pub const REFRESH: InvalidationId = InvalidationId(1);
-
-/// A checkout's identity across changes to its Git directory.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum CheckoutId {
-    /// The checkout that started the monitor.
-    Primary,
-    /// An additional checkout's Git worktree ID.
-    Linked(gix::bstr::BString),
-}
 
 /// Work requested by the application. Dropping every sender stops the monitor.
 pub enum Request {
@@ -47,7 +35,7 @@ pub enum Request {
         /// The checkout whose status is requested.
         checkout: CheckoutId,
         /// Extra invalidation supplied by the caller.
-        refresh: StatusRefresh,
+        refresh: RefreshMode,
         /// Receives a snapshot that may include entry errors. Collection failures schedule a reload.
         response: oneshot::Sender<StatusResult>,
     },
@@ -55,16 +43,6 @@ pub enum Request {
 
 pub type StatusResult = Result<Refresh>;
 type Reply = (oneshot::Sender<StatusResult>, StatusResult);
-
-/// How to refresh a snapshot in addition to consuming pending filesystem notifications.
-pub enum StatusRefresh {
-    /// Use the invalidations collected by the monitor.
-    Pending,
-    /// Include changes known to the caller.
-    Scoped(Changes),
-    /// Invalidate the entire snapshot for this checkout.
-    Full,
-}
 
 /// A project monitor with on-demand status for its checkouts and GitButler's refresh signals.
 ///
@@ -80,9 +58,8 @@ struct Project<F> {
     open_at: PathBuf,
     open_options: gix::open::Options,
     status_options: fn(&gix::Repository) -> Result<Options>,
-    status: HashMap<CheckoutId, WorktreeStatusHandle>,
+    status: Subscriptions,
     checkouts: HashSet<CheckoutId>,
-    status_retries: HashMap<CheckoutId, Instant>,
     reconcile: bool,
     retry: Option<SubscriptionRetry>,
 }
@@ -114,9 +91,8 @@ where
             selector,
             open_options: repo.open_options().clone_without_trust(),
             status_options,
-            status: HashMap::new(),
+            status: Subscriptions::default(),
             checkouts: HashSet::new(),
-            status_retries: HashMap::new(),
             reconcile: false,
             retry: None,
         };
@@ -175,18 +151,13 @@ where
                     None => break,
                 },
                 _ = wait_until(state.retry.as_ref().map(|retry| retry.at)) => {},
-                _ = wait_until(state.status_retries.values().copied().min()) => {
-                    let now = Instant::now();
-                    idle.state_mut().0.status_retries.retain(|checkout, at| {
-                        if *at > now {
-                            return true;
-                        }
-                        on_status_retry(checkout.clone());
-                        false
-                    });
+                _ = wait_until(state.status.next_retry()) => {
+                    for checkout in idle.state_mut().0.status.take_due_retries(Instant::now()) {
+                        on_status_retry(checkout);
+                    }
                 }
                 _ = async {
-                    idle.monitor().ready_with_status_async(state.status.values()).await;
+                    idle.monitor().ready_with_status_async(state.status.handles()).await;
                     if !debounce.is_zero() {
                         tokio::time::sleep(debounce).await;
                     }
@@ -217,8 +188,9 @@ where
         match &request {
             Some(Request::SetCheckouts(selected)) => {
                 let next: HashSet<_> = selected.iter().cloned().collect();
-                self.status
-                    .retain(|id, _| !self.checkouts.contains(id) || next.contains(id));
+                for closed in self.checkouts.difference(&next) {
+                    self.status.remove(closed);
+                }
                 self.checkouts = next;
             }
             Some(Request::ReconcileSubscriptions) => {
@@ -229,14 +201,12 @@ where
         }
         let mut outcome = self.service_repository(repository);
         if outcome.primary.is_some() {
-            self.status_retries.clear();
             self.reconcile = true;
             self.retry = None;
         }
         self.reconcile |= outcome.changes.configuration
             || outcome.changes.layout
             || outcome.additional_invalidations.contains(&REFRESH);
-        self.status.retain(|_, handle| !handle.is_closed());
         drop(removals);
 
         if let Some(Request::Snapshot {
@@ -247,25 +217,7 @@ where
             && !response.is_closed()
         {
             let result = self.snapshot(repository, &checkout, refresh, &response);
-            self.status_retries.remove(&checkout);
-            if result.is_err() && !repository.is_primary_missing() {
-                // Failures opening a checkout or reading its options predate a Gix handle.
-                let now = Instant::now();
-                let at = self
-                    .retry
-                    .as_ref()
-                    .map(|retry| retry.at)
-                    .or_else(|| {
-                        self.status
-                            .get(&checkout)?
-                            .refresh_failure()
-                            .map(|failure| failure.retry_at)
-                    })
-                    .filter(|at| *at > now)
-                    .unwrap_or(now + repository.options().retry_interval);
-                self.status_retries.insert(checkout, at);
-            }
-            outcome.coverage = repository.coverage_with_status(self.status.values());
+            outcome.coverage = repository.coverage_with_status(self.status.handles());
             return (outcome, Some((response, result)));
         }
         (outcome, None)
@@ -307,15 +259,13 @@ where
         }
         let mut outcome = if self.blocked() {
             Outcome {
-                coverage: repository.coverage_with_status(self.status.values()),
+                coverage: repository.coverage_with_status(self.status.handles()),
                 ..Outcome::default()
             }
         } else {
-            repository.service_with_status(
-                Instant::now(),
-                || reopened.take().map_or_else(open, Ok),
-                self.status.values_mut(),
-            )
+            self.status.service(repository, Instant::now(), || {
+                reopened.take().map_or_else(open, Ok)
+            })
         };
         outcome.errors.extend(error);
         outcome
@@ -325,50 +275,23 @@ where
         &mut self,
         repository: &RepositoryMonitor,
         checkout: &CheckoutId,
-        refresh: StatusRefresh,
+        refresh: RefreshMode,
         response: &oneshot::Sender<StatusResult>,
     ) -> StatusResult {
-        // Record explicit writes even if reopening the checkout fails. New handles start full.
-        if let Some(handle) = self.status.get_mut(checkout) {
-            match refresh {
-                StatusRefresh::Pending => {
-                    if let Some(failure) = handle.refresh_failure()
-                        && failure.retry_at > Instant::now()
-                    {
-                        anyhow::bail!("{}", failure.message);
-                    }
-                }
-                StatusRefresh::Scoped(changes) => handle.invalidate_changes(&changes),
-                StatusRefresh::Full => handle.invalidate(),
-            }
+        if let Some(retry) = &self.retry {
+            self.status.defer(checkout, refresh, retry.at);
+            anyhow::bail!("status refresh waits for subscription selection to recover");
         }
-        anyhow::ensure!(
-            !repository.is_primary_missing(),
-            "the primary Git directory is missing"
-        );
-        anyhow::ensure!(
-            self.retry.is_none(),
-            "status refresh waits for subscription selection to recover"
-        );
-        let layout = match checkout {
-            CheckoutId::Primary => repository.layout(),
-            CheckoutId::Linked(id) => repository
-                .worktree_by_id(Some(id.as_ref()))?
-                .with_context(|| format!("linked worktree {id:?} is not monitored"))?,
-        };
-        let repo = repository.open_worktree(&layout.git_dir)?;
-        let options = (self.status_options)(&repo)?;
-        let handle = match self.status.entry(checkout.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let handle = entry.into_mut();
-                handle.set_options(options);
-                handle
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(repository.worktree_status(&repo, options)?)
-            }
-        };
-        let result = handle.refresh(&repo, || response.is_closed())?;
+        let result = self.status.refresh(
+            repository,
+            checkout,
+            refresh,
+            |repo| {
+                (self.status_options)(repo)
+                    .map_err(|err| gix::Error::from_boxed(err.into_boxed_dyn_error()))
+            },
+            || response.is_closed(),
+        )?;
         if !self.checkouts.contains(checkout) && result.snapshot().is_clean() {
             self.status.remove(checkout);
         }

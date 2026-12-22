@@ -10,12 +10,13 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use but_filemonitor::{CheckoutId, FileMonitor, Request, StatusRefresh};
+use but_filemonitor::{FileMonitor, Request};
 use gix::notify::{
     Changes, CoverageStatus, Outcome, PathChange, PrimaryChange, Scope, WorktreeChange,
     WorktreeCoverage,
     plumbing::{EventKind, PathKind},
 };
+use gix::status::monitor::{CheckoutId, RefreshMode};
 use tokio::sync::{mpsc, oneshot};
 
 async fn expect_outcome(
@@ -424,7 +425,7 @@ async fn full_status_refresh_preserves_watches_without_spurious_invalidations() 
     .await?;
     control.send(Request::SetCheckouts(vec![
         CheckoutId::Primary,
-        CheckoutId::Linked("linked".into()),
+        CheckoutId::Other(Some("linked".into())),
     ]))?;
     for checkout in [&repo, &linked_repo] {
         snapshot(&control, checkout, false).await?;
@@ -587,9 +588,9 @@ async fn snapshot(
     refresh: bool,
 ) -> Result<gix::status::monitor::Refresh> {
     let refresh = if refresh {
-        StatusRefresh::Full
+        RefreshMode::Full
     } else {
-        StatusRefresh::Pending
+        RefreshMode::Pending
     };
     snapshot_with_refresh(control, repo, refresh).await
 }
@@ -597,15 +598,15 @@ async fn snapshot(
 async fn snapshot_with_refresh(
     control: &mpsc::UnboundedSender<Request>,
     repo: &gix::Repository,
-    refresh: StatusRefresh,
+    refresh: RefreshMode,
 ) -> Result<gix::status::monitor::Refresh> {
     let (response, received) = oneshot::channel();
     control
         .send(Request::Snapshot {
             checkout: match repo.worktree() {
-                Some(worktree) => worktree
-                    .id()?
-                    .map_or(CheckoutId::Primary, |id| CheckoutId::Linked(id.to_owned())),
+                Some(worktree) => worktree.id()?.map_or(CheckoutId::Primary, |id| {
+                    CheckoutId::Other(Some(id.to_owned()))
+                }),
                 None => CheckoutId::Primary,
             },
             refresh,
@@ -1129,7 +1130,7 @@ async fn checkout_demand_retains_each_baseline_and_preserves_metadata_watches() 
     settle(&mut received).await;
     control.send(Request::SetCheckouts(vec![
         CheckoutId::Primary,
-        CheckoutId::Linked("linked".into()),
+        CheckoutId::Other(Some("linked".into())),
     ]))?;
     let main = snapshot(&control, &repo, false).await?;
     assert!(
@@ -1183,9 +1184,9 @@ async fn checkout_demand_retains_each_baseline_and_preserves_metadata_watches() 
         "alternating requests keeps both previous status baselines"
     );
     settle(&mut received).await;
-    control.send(Request::SetCheckouts(vec![CheckoutId::Linked(
+    control.send(Request::SetCheckouts(vec![CheckoutId::Other(Some(
         "linked".into(),
-    )]))?;
+    ))]))?;
     assert!(
         snapshot(&control, &repo, false).await?.changed(),
         "a navigator read after closing main obtains a fresh baseline"
@@ -1292,7 +1293,7 @@ async fn status_consumers_preserve_explicit_metadata_only_native_coverage() -> R
     let refreshed = snapshot_with_refresh(
         &control,
         &repo,
-        StatusRefresh::Scoped(Changes {
+        RefreshMode::Scoped(Changes {
             index: true,
             worktree: Some(Scope::Paths(vec![PathChange {
                 path: "hi".into(),

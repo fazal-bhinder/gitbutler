@@ -2021,6 +2021,55 @@ mod status_snapshot_tests {
     }
 
     #[test]
+    fn pairing_a_deletion_keeps_unrelated_tracked_edits_cached() {
+        let dir = repo_with("original\n");
+        let root = dir.path();
+        for name in ["a", "b"] {
+            std::fs::write(root.join(name), "tracked\n").unwrap();
+        }
+        git(root, &["add", "a", "b"]);
+        git(root, &["commit", "-qm", "track unrelated files"]);
+        for name in ["a", "b"] {
+            std::fs::write(root.join(name), "modified contents\n").unwrap();
+        }
+        std::fs::remove_file(root.join("file")).unwrap();
+        let repo = gix::open_opts(root, gix::open::Options::isolated()).unwrap();
+        let project = repo.monitor(Default::default()).unwrap();
+        let mut handle = project
+            .worktree_status(
+                &repo,
+                but_core::diff::status_monitor_options(&repo).unwrap(),
+            )
+            .unwrap();
+        let roots = LinkedRoots::new();
+        let (first, _) =
+            worktree_files_with_status(&repo, None, Some(snapshot(&repo, &mut handle)), &roots)
+                .unwrap();
+        assert_eq!(first.len(), 3, "two tracked edits and a deletion");
+        assert_eq!(first[2].path, "file", "the source is still unpaired");
+
+        std::fs::write(root.join("renamed"), "original\n").unwrap();
+        handle.invalidate_changes(&gix::notify::Changes::worktree_paths(["renamed"]));
+        let refresh = snapshot(&repo, &mut handle);
+        let (second, _) =
+            worktree_files_with_status(&repo, Some(&first), Some(refresh), &roots).unwrap();
+        assert_eq!(second.len(), 3, "the destination replaces the deletion");
+        assert_eq!(
+            second[2].previous_path.as_deref(),
+            Some("file"),
+            "the late destination pairs with the retained source"
+        );
+        for (before, after) in first.iter().zip(&second).take(2) {
+            assert_eq!(after.path, before.path, "the tracked edit remains");
+            assert_eq!(
+                after.worktree_version, before.worktree_version,
+                "rename detection needn't reread {}",
+                after.path
+            );
+        }
+    }
+
+    #[test]
     fn scoped_changes_at_a_staged_rename_source_reconsider_both_paths() {
         let dir = repo_with("one\n");
         git(dir.path(), &["mv", "file", "renamed"]);

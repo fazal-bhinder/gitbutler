@@ -23,7 +23,6 @@
 	"featureFlags": {
 		/// Control how the filesystem watch should be established.
 		/// Possible values: "auto", "legacy", "modern".
-		"watchMode": "auto",
 		"writeCommitEvolution": false,
 		"tuiFileBrowser": false,
 		/// Open the experimental native client (GPUI) instead of the web app when GitButler starts,

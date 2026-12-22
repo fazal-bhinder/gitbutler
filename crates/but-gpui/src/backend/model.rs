@@ -78,8 +78,8 @@ pub struct Workspace {
     /// shown, in `worktrees`' order.
     pub lanes: Vec<Lane>,
     pub uncommitted: Vec<FileChange>,
-    /// Whether these rows, even an empty list, represent the last Gix snapshot.
-    pub(crate) from_snapshot: bool,
+    /// The Gix snapshot these rows represent, even when empty. Direct reads have none.
+    pub(crate) from_snapshot: Option<gix::status::monitor::SnapshotId>,
     /// The tree of the main checkout's `HEAD` that `uncommitted` was read against. While it's
     /// the same, an operation on commits left the files as they were: see [`super::Kept`].
     pub tree: Option<gix::ObjectId>,
@@ -164,7 +164,7 @@ pub struct Worktree {
     pub branch: Option<FullName>,
     pub uncommitted: Vec<FileChange>,
     /// As in the main checkout, scoped refreshes need the last applied snapshot.
-    pub(crate) from_snapshot: bool,
+    pub(crate) from_snapshot: Option<gix::status::monitor::SnapshotId>,
     /// The Git command it's stopped partway through, like `git rebase`.
     pub git_operation: Option<&'static str>,
     /// The tree of its `HEAD` that `uncommitted` was read against, as the main checkout's.
@@ -1439,7 +1439,7 @@ mod tests {
             path: "/work/agent".into(),
             branch: None,
             uncommitted: Vec::new(),
-            from_snapshot: false,
+            from_snapshot: None,
             git_operation: None,
             tree: None,
             updated_at: Some(crate::ui::now() - days * DAY),

@@ -105,7 +105,7 @@ pub fn reload_uncommitted_with_status(
     if main {
         (shown.uncommitted, shown.from_snapshot) = super::worktree_files_requested(
             &repo,
-            shown.from_snapshot.then_some(&shown.uncommitted),
+            (&shown.uncommitted, shown.from_snapshot),
             status
                 .as_deref()
                 .and_then(|requests| requests.snapshot(&Checkout::Main)),
@@ -165,7 +165,7 @@ fn read(
     status: Option<super::watch::StatusResponse>,
     roots: &LinkedRoots,
 ) -> KeptWorktree {
-    let baseline = previous.from_snapshot.then_some(previous.files.as_slice());
+    let baseline = (previous.files.as_slice(), previous.from_snapshot);
     match super::worktree_files_requested(checkout, baseline, status, roots) {
         Ok((files, from_snapshot)) => KeptWorktree {
             files,
@@ -177,7 +177,7 @@ fn read(
             tracing::warn!("couldn't read worktree {name}: {err:#}");
             // Gix may have published a refresh before conversion failed. Its next
             // coverage starts there, while we're still showing the older files.
-            previous.from_snapshot = false;
+            previous.from_snapshot = None;
             previous
         }
     }
@@ -771,9 +771,13 @@ mod tests {
                 )
                 .unwrap();
             let initial = handle.refresh(&repo, || false).unwrap();
-            let (uncommitted, from_snapshot) =
-                worktree_files_with_status(&repo, None, Some(initial), &super::LinkedRoots::new())
-                    .unwrap();
+            let (uncommitted, from_snapshot) = worktree_files_with_status(
+                &repo,
+                (&[], None),
+                Some(initial),
+                &super::LinkedRoots::new(),
+            )
+            .unwrap();
             let shown = crate::backend::Workspace {
                 worktrees: vec![crate::backend::Worktree {
                     name: "agent".into(),
@@ -808,10 +812,15 @@ mod tests {
             assert_eq!(previous[0].lines, Some((1, 1)));
             let next = handle.refresh(&repo, || false).unwrap();
             assert!(next.coverage().unstaged().is_none());
-            assert!(!shown.worktrees[0].from_snapshot);
-            let (recovered, _) =
-                worktree_files_with_status(&repo, None, Some(next), &super::LinkedRoots::new())
-                    .unwrap();
+            let baseline = shown.worktrees[0].from_snapshot;
+            assert!(baseline.is_none(), "the failed read cleared the baseline");
+            let (recovered, _) = worktree_files_with_status(
+                &repo,
+                (previous, baseline),
+                Some(next),
+                &super::LinkedRoots::new(),
+            )
+            .unwrap();
             assert_eq!(recovered[0].lines, Some((2, 1)));
             assert_ne!(recovered[0].worktree_version, previous[0].worktree_version);
         });

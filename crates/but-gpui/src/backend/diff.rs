@@ -1243,9 +1243,9 @@ mod tests {
             )
             .unwrap();
         let roots = super::super::LinkedRoots::new();
-        let (first, _) = worktree_files_with_status(
+        let (first, first_id) = worktree_files_with_status(
             &repo,
-            None,
+            (&[], None),
             Some(handle.refresh(&repo, || false).unwrap()),
             &roots,
         )
@@ -1266,8 +1266,8 @@ mod tests {
         // A write after the refresh belongs to the next observation. Reading its
         // size now would pair the new stamp with the old line count and patch.
         std::fs::write(dir.path().join("untouched"), "later\nedit\n").unwrap();
-        let (second, _) =
-            worktree_files_with_status(&repo, Some(&first), Some(refresh), &roots).unwrap();
+        let (second, second_id) =
+            worktree_files_with_status(&repo, (&first, first_id), Some(refresh), &roots).unwrap();
         assert_eq!(second[1].path, "untouched");
         assert_eq!(second[1].size, first[1].size);
         assert_eq!(second[1].worktree_version, first[1].worktree_version);
@@ -1283,7 +1283,7 @@ mod tests {
         handle.invalidate_changes(&gix::notify::Changes::worktree_paths(["untouched"]));
         let (latest, _) = worktree_files_with_status(
             &repo,
-            Some(&second),
+            (&second, second_id),
             Some(handle.refresh(&repo, || false).unwrap()),
             &roots,
         )

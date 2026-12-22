@@ -3890,7 +3890,7 @@ feature: CreateCommit on gitbutler/workspace; undid Created commit: on feature, 
             .set_modified(at)
             .unwrap();
         let (second, _) =
-            crate::backend::worktree_files_requested(&repo, Some(&first), None, &roots).unwrap();
+            crate::backend::worktree_files_requested(&repo, (&first, None), None, &roots).unwrap();
         assert_eq!(
             second[0].lines,
             Some((2, 0)),

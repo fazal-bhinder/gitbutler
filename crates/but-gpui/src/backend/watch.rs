@@ -210,6 +210,8 @@ fn notification_options() -> gix::notify::Options {
         // Share native watches within a project. Changing the pool's coverage can
         // invalidate every subscriber, so unrelated projects get their own pool.
         watch_pool: Some(Default::default()),
+        // Deliver the first save immediately, then batch bursts independently per checkout.
+        worktree_batch_interval: Duration::from_millis(60),
         worktree_coverage: Some(WorktreeCoverage::ExcludeIgnoredFiles),
         ..Default::default()
     }

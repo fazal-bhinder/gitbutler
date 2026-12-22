@@ -173,14 +173,12 @@ impl Store {
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
             while let Some(first) = changed.next().await {
-                let mut files = false;
                 let events =
                     std::iter::once(first).chain(std::iter::from_fn(|| changed.try_recv().ok()));
                 let Ok(()) = this.update(cx, |store, cx| {
                     let mut reloads: HashMap<ProjectId, Reload> = HashMap::new();
                     let now = crate::ui::now();
                     for (id, change, checkout, paths) in events {
-                        files |= change == WatchChange::Files;
                         // What the app's own operations write isn't activity in the checkout,
                         // nor is what a repository cloned inside it writes to its own .git.
                         let own = store.busy_in(&id) || store.own_write(&id, now);
@@ -207,13 +205,6 @@ impl Store {
                 }) else {
                     break;
                 };
-                // Gix debounces metadata, not worktree edits. Dispatch the first save immediately,
-                // then collect a burst instead of rebuilding file rows for every write.
-                if files {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(60))
-                        .await;
-                }
             }
         })
     }

@@ -112,6 +112,17 @@ pub struct Watcher {
 }
 
 impl Watcher {
+    pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<Request>) {
+        let (requests, receiver) = mpsc::unbounded_channel();
+        (
+            Self {
+                requests,
+                checkouts: HashSet::new(),
+            },
+            receiver,
+        )
+    }
+
     pub fn is_closed(&self) -> bool {
         self.requests.is_closed()
     }
@@ -218,7 +229,7 @@ pub fn watch(
         but_core::diff::status_monitor_options,
         active_worktree_filter,
     )?;
-    let (requests, requested) = mpsc::unbounded_channel();
+    let (watcher, requested) = Watcher::channel();
     runtime().spawn(async move {
         if let Err(err) = monitor
             .run(
@@ -245,10 +256,7 @@ pub fn watch(
             tracing::warn!(?err, "file watcher stopped");
         }
     });
-    Ok(Watcher {
-        requests,
-        checkouts: HashSet::new(),
-    })
+    Ok(watcher)
 }
 
 fn forward(outcome: Outcome, mut on_change: impl FnMut(Change, Checkout, Vec<Arc<str>>)) {
@@ -380,11 +388,7 @@ mod tests {
 
     #[test]
     fn a_slow_checkout_yields_to_new_demand_without_sleeping() {
-        let (requests, _) = mpsc::unbounded_channel();
-        let watcher = Watcher {
-            requests,
-            checkouts: HashSet::new(),
-        };
+        let (watcher, _) = Watcher::channel();
         let mut batch = watcher.incremental_status(None, false);
         assert!(
             !batch.defer("first".into(), false),
@@ -417,11 +421,7 @@ mod tests {
 
     #[test]
     fn a_full_workspace_load_prepares_subscriptions_once() {
-        let (requests, mut received) = mpsc::unbounded_channel();
-        let watcher = Watcher {
-            requests,
-            checkouts: HashSet::new(),
-        };
+        let (watcher, mut received) = Watcher::channel();
         let status = watcher.status_requests(None);
         let _primary = status.snapshot(&Checkout::Main).unwrap();
         let _linked = status.snapshot(&Checkout::Linked("linked".into())).unwrap();

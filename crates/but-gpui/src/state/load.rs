@@ -117,6 +117,41 @@ impl Reload {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    RetryLoad,
+    Reopen,
+    CheckFolder,
+}
+
+impl ProjectEntry {
+    fn watched(&self) -> bool {
+        self.watcher
+            .as_ref()
+            .is_some_and(|watcher| !watcher.is_closed())
+    }
+
+    fn recovery(&self, selected: Option<&ProjectId>) -> Option<Recovery> {
+        if self.loading || (!self.expanded && selected != Some(&self.id)) {
+            return None;
+        }
+        let watched = self.watched();
+        if self.gone {
+            // A live monitor reports restoration, even after a failed workspace load.
+            return (!watched).then_some(Recovery::CheckFolder);
+        }
+        if self.expanded && !watched {
+            // A successful workspace read doesn't mean the watcher started or stayed alive.
+            return Some(Recovery::Reopen);
+        }
+        if self.error.is_some() {
+            // A workspace error can be fixed without a Git event.
+            return Some(Recovery::RetryLoad);
+        }
+        (!watched).then_some(Recovery::CheckFolder)
+    }
+}
+
 impl Store {
     /// Retain status for selected or split Uncommitted pages, even when off screen.
     pub(super) fn update_status_checkouts(&mut self) {
@@ -723,40 +758,54 @@ impl Store {
     /// if necessary.
     pub fn reload_or_open(&mut self, id: &ProjectId, cx: &mut Context<Self>) {
         if let Some(entry) = self.project_mut(id)
-            && entry.watcher.as_ref().is_some_and(Watcher::is_closed)
+            && entry.expanded
+            && !entry.watched()
         {
             entry.watcher = None;
-        }
-        match (self.project(id)).is_some_and(|entry| entry.expanded && entry.watcher.is_none()) {
-            true => self.open_project(id, cx),
-            false => self.reload(id, cx),
+            self.open_project(id, cx);
+        } else {
+            self.reload(id, cx);
         }
     }
 
-    /// Gix reports missing and restored checkouts. Check folders ourselves only for unwatched
-    /// projects and failed loads that may have been fixed outside the app.
-    pub fn recheck_folders(&mut self, cx: &mut Context<Self>) {
+    /// On activation, recover only what the project monitors can't.
+    pub fn recover_projects(&mut self, cx: &mut Context<Self>) {
         let selected = self.selection.as_ref().map(Selection::project);
-        let checked: Vec<(ProjectId, PathBuf)> = (self.projects.iter())
-            .filter(|entry| entry.expanded || selected == Some(&entry.id))
-            .filter(|entry| {
-                entry.error.is_some() || entry.watcher.as_ref().is_none_or(Watcher::is_closed)
+        let recoveries: Vec<_> = self
+            .projects
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .recovery(selected)
+                    .map(|action| (entry.id.clone(), action))
             })
-            .map(|entry| (entry.id.clone(), entry.project.path.clone()))
             .collect();
-        cx.spawn(async move |this, cx| {
-            for (id, path) in checked {
-                let gone = backend::folder_gone(path).await;
-                this.update(cx, |store, cx| {
-                    if store
-                        .project(&id)
-                        .is_some_and(|entry| gone == entry.error.is_none())
-                    {
-                        store.reload_or_open(&id, cx);
-                    }
-                })
-                .ok();
+        for (id, recovery) in recoveries {
+            match recovery {
+                // A failed load already rebuilds the workspace. Keep the monitor's status.
+                Recovery::RetryLoad => self.load(&id, Reload::default(), cx),
+                Recovery::Reopen => self.reload_or_open(&id, cx),
+                Recovery::CheckFolder => self.check_folder(id, cx),
             }
+        }
+    }
+
+    /// A project missing at startup has no watcher. Neither does a collapsed project's page.
+    fn check_folder(&self, id: ProjectId, cx: &mut Context<Self>) {
+        let Some(path) = self.path(&id) else { return };
+        cx.spawn(async move |this, cx| {
+            let gone = backend::folder_gone(path.clone()).await;
+            this.update(cx, |store, cx| {
+                let selected = store.selection.as_ref().map(Selection::project);
+                if let Some(entry) = store.project(&id)
+                    && entry.project.path == path
+                    && entry.recovery(selected) == Some(Recovery::CheckFolder)
+                    && gone != entry.gone
+                {
+                    store.reload_or_open(&id, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -1459,6 +1508,77 @@ mod tests {
     use crate::backend::watch::Change;
     use crate::backend::{CommitId, Workspace, short_ref};
     use crate::state::Selection;
+
+    #[test]
+    fn window_activation_leaves_checkout_recovery_to_a_live_monitor() {
+        use super::{Project, ProjectEntry, Recovery, Watcher};
+
+        let (watcher, receiver) = Watcher::channel();
+        let mut entry = ProjectEntry {
+            project: Project {
+                id: "project".into(),
+                name: "fixture".into(),
+                path: "project".into(),
+                last_active: None,
+                last_fetch: None,
+            },
+            id: "project".into(),
+            expanded: true,
+            workspace: None,
+            error: None,
+            gone: false,
+            target_choice: None,
+            commits_above: None,
+            loading: false,
+            queued: None,
+            watcher: Some(watcher),
+        };
+        assert_eq!(entry.recovery(None), None, "a live monitor needs no help");
+        entry.error = Some("load failed".into());
+        assert_eq!(
+            entry.recovery(None),
+            Some(Recovery::RetryLoad),
+            "a workspace error need not produce a Git event"
+        );
+        entry.gone = true;
+        assert_eq!(
+            entry.recovery(None),
+            None,
+            "gix reports restoration even after a failed load"
+        );
+        drop(receiver);
+        assert_eq!(
+            entry.recovery(None),
+            Some(Recovery::CheckFolder),
+            "don't reopen a missing project until its folder returns"
+        );
+        entry.read();
+        assert_eq!(
+            entry.recovery(None),
+            Some(Recovery::Reopen),
+            "a stopped watcher needs replacing even after a successful read"
+        );
+        entry.watcher = None;
+        assert_eq!(
+            entry.recovery(None),
+            Some(Recovery::Reopen),
+            "retry a watcher that failed to start"
+        );
+        entry.loading = true;
+        assert_eq!(
+            entry.recovery(None),
+            None,
+            "don't race an open already underway"
+        );
+        entry.loading = false;
+        entry.expanded = false;
+        assert_eq!(entry.recovery(None), None, "leave collapsed projects alone");
+        assert_eq!(
+            entry.recovery(Some(&entry.id)),
+            Some(Recovery::CheckFolder),
+            "a collapsed project's selected page has no monitor"
+        );
+    }
 
     #[test]
     fn status_demand_shares_checkouts_across_selected_and_split_pages() {

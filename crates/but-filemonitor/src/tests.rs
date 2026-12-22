@@ -18,25 +18,25 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
         let (out, mut events) = mpsc::unbounded_channel();
         let repo = ctx.repo.get()?;
         let mut state = State::new(&repo, out)?;
-        let mut monitor = FileMonitor::new_with_sentinel(
+        let mut monitor = FileMonitor::new(
             &repo,
             Default::default(),
             |_| Ok(Default::default()),
             active_worktree_filter,
-            false,
         )?;
 
         let outcome = |changes| Outcome {
             changes,
             ..Default::default()
         };
-        let sentinel_change = monitor.repository.options().additional_paths[0]
-            .changes
-            .clone();
+        let sentinel_change = || Outcome {
+            additional_invalidations: vec![REFRESH],
+            ..Default::default()
+        };
         invoke_bash_at_dir("git worktree add ../linked", &main);
         fs::write(&state.sentinel, "external process")?;
         monitor.service(Some(Request::ReconcileSubscriptions));
-        state.publish(&monitor.repository, outcome(sentinel_change.clone()));
+        state.publish(&monitor.repository, sentinel_change());
         let registration = monitor
             .repository
             .layout()
@@ -74,7 +74,7 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
         ctx.set_worktree_archived("linked".into(), true)?;
         but_project_handle::write_refresh_sentinel(&ctx.project_data_dir);
         monitor.service(Some(Request::ReconcileSubscriptions));
-        state.publish(&monitor.repository, outcome(sentinel_change));
+        state.publish(&monitor.repository, sentinel_change());
         assert_eq!(
             monitor.repository.options().worktree_filter.as_deref(),
             Some([].as_slice())

@@ -195,13 +195,17 @@ async fn files_refresh_sentinel_and_idle_shutdown() -> Result<()> {
         std::fs::create_dir_all(&storage)?;
         std::fs::write(storage.join("REFRESH"), "another-process")?;
         expect_outcome(&mut events, |outcome| {
-            outcome.changes.references && outcome.changes.layout
+            outcome
+                .additional_invalidations
+                .contains(&but_filemonitor::REFRESH)
         })
         .await?;
         // Once the directory exists, the sentinel itself still triggers later refreshes.
         std::fs::write(storage.join("REFRESH"), "another-process-again")?;
         expect_outcome(&mut events, |outcome| {
-            outcome.changes.references && outcome.changes.layout
+            outcome
+                .additional_invalidations
+                .contains(&but_filemonitor::REFRESH)
         })
         .await?;
 
@@ -257,7 +261,9 @@ async fn refresh_sentinel_follows_live_storage_configuration() -> Result<()> {
     let sentinel = storage.join("REFRESH");
     std::fs::write(&sentinel, "after changing storage")?;
     expect_outcome(&mut events, |outcome| {
-        outcome.changes.references && outcome.changes.layout
+        outcome
+            .additional_invalidations
+            .contains(&but_filemonitor::REFRESH)
     })
     .await
     .context("REFRESH at the new external storage path")?;
@@ -269,7 +275,9 @@ async fn refresh_sentinel_follows_live_storage_configuration() -> Result<()> {
     settle(&mut events).await;
     std::fs::rename(&replacement, &sentinel)?;
     expect_outcome(&mut events, |outcome| {
-        outcome.changes.references && outcome.changes.layout
+        outcome
+            .additional_invalidations
+            .contains(&but_filemonitor::REFRESH)
     })
     .await
     .context("atomic replacement of the external REFRESH sentinel")?;
@@ -403,6 +411,9 @@ async fn full_status_refresh_preserves_watches_without_spurious_invalidations() 
     );
     let linked_repo = gix::open_opts(&linked, gix::open::Options::isolated())?;
     let identity = linked_repo.git_dir().canonicalize()?;
+    // Establish stable coverage first: installing a new native watch can itself invalidate the pool.
+    let storage = but_project_handle::gitbutler_storage_path(&repo)?;
+    std::fs::create_dir_all(&storage)?;
     let (control, mut events, task) = start(&repo)?;
     expect_outcome(&mut events, |outcome| {
         matches!(outcome.changes.worktree, Some(Scope::All))
@@ -448,13 +459,26 @@ async fn full_status_refresh_preserves_watches_without_spurious_invalidations() 
     .await?;
 
     settle(&mut events).await;
-    let storage = but_project_handle::gitbutler_storage_path(&repo)?;
-    std::fs::create_dir_all(&storage)?;
+    let before = snapshot(&control, &repo, false).await?.snapshot().id();
     std::fs::write(storage.join("REFRESH"), "after refresh")?;
-    expect_outcome(&mut events, |outcome| {
-        outcome.changes.references && outcome.changes.layout
+    let signal = expect_outcome(&mut events, |outcome| {
+        outcome
+            .additional_invalidations
+            .contains(&but_filemonitor::REFRESH)
     })
     .await?;
+    assert!(
+        signal.changes.is_empty(),
+        "GitButler metadata is not Git state: {:?}, rescans: {}",
+        signal.changes,
+        signal.statistics.rescans
+    );
+    let after = snapshot(&control, &repo, false).await?;
+    assert_eq!(
+        before,
+        after.snapshot().id(),
+        "the refresh signal preserves the open pane's status baseline"
+    );
 
     drop(control);
     tokio::time::timeout(Duration::from_secs(10), task).await???;
@@ -682,7 +706,9 @@ async fn primary_recovery_keeps_servicing_and_reacquires_open_pane_status() -> R
     std::fs::create_dir_all(&storage)?;
     std::fs::write(storage.join("REFRESH"), "another-process")?;
     expect_outcome(&mut events, |outcome| {
-        outcome.changes.references && outcome.changes.layout
+        outcome
+            .additional_invalidations
+            .contains(&but_filemonitor::REFRESH)
     })
     .await
     .context("GitButler's refresh signal follows the relocated Git directory")?;

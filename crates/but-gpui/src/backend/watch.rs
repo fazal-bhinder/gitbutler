@@ -19,7 +19,7 @@ use super::{Checkout, Project, open, runtime};
 pub enum Change {
     /// Repository settings, layout and all workspace views.
     Full,
-    /// References and Git operation state.
+    /// Application metadata, references and Git operation state, keeping unaffected file lists.
     Commits,
     /// Uncommitted files of one checkout.
     Files,
@@ -262,7 +262,10 @@ pub fn watch(
 fn forward(outcome: Outcome, mut on_change: impl FnMut(Change, Checkout, Vec<Arc<str>>)) {
     let mut changes = outcome.changes;
     changes.layout |= outcome.primary.is_some();
-    forward_changes(changes, Checkout::Main, &mut on_change);
+    let workspace = outcome
+        .additional_invalidations
+        .contains(&but_filemonitor::REFRESH);
+    forward_changes(changes, Checkout::Main, workspace, &mut on_change);
     for worktree in outcome.other_worktrees {
         let checkout = worktree
             .worktree_id()
@@ -272,7 +275,7 @@ fn forward(outcome: Outcome, mut on_change: impl FnMut(Change, Checkout, Vec<Arc
                 on_change(Change::Full, Checkout::Main, Vec::new());
             }
             WorktreeChange::Changed(changes) => match checkout {
-                Ok(checkout) => forward_changes(changes, checkout, &mut on_change),
+                Ok(checkout) => forward_changes(changes, checkout, false, &mut on_change),
                 Err(error) => {
                     tracing::warn!(?error, "could not identify monitored checkout");
                     on_change(Change::Full, Checkout::Main, Vec::new());
@@ -285,11 +288,12 @@ fn forward(outcome: Outcome, mut on_change: impl FnMut(Change, Checkout, Vec<Arc
 fn forward_changes(
     changes: Changes,
     checkout: Checkout,
+    workspace: bool,
     on_change: &mut impl FnMut(Change, Checkout, Vec<Arc<str>>),
 ) {
     if changes.configuration || changes.attributes || changes.layout {
         on_change(Change::Full, checkout.clone(), Vec::new());
-    } else if changes.references || changes.operations {
+    } else if workspace || changes.references || changes.operations {
         on_change(Change::Commits, checkout.clone(), Vec::new());
     }
     if changes.index || changes.ignores || changes.worktree.is_some() {
@@ -987,6 +991,23 @@ mod tests {
                 (Change::Files, Checkout::Main, vec![Arc::from("file")])
             ],
             "commit reloads preserve simultaneous checkout invalidations and file activity"
+        );
+    }
+
+    #[test]
+    fn application_metadata_reloads_the_workspace_without_inventing_file_activity() {
+        let mut events = Vec::new();
+        forward(
+            Outcome {
+                additional_invalidations: vec![but_filemonitor::REFRESH],
+                ..Outcome::default()
+            },
+            |change, checkout, paths| events.push((change, checkout, paths)),
+        );
+        assert_eq!(
+            events,
+            vec![(Change::Commits, Checkout::Main, Vec::new())],
+            "the sentinel signals application state, not a Git write"
         );
     }
 

@@ -13,7 +13,7 @@ use gix::{
 };
 use tokio::sync::mpsc;
 
-use crate::{FileMonitor, Request, active_worktree_filter};
+use crate::{FileMonitor, REFRESH, Request, active_worktree_filter};
 
 /// The checkout whose state needs to be refreshed.
 #[derive(Debug)]
@@ -53,7 +53,7 @@ pub struct FileMonitorHandle {
 /// computed diffs and hunk assignments can use the gitbutler-watcher adapter.
 pub fn spawn(ctx: &Context) -> Result<(FileMonitorHandle, mpsc::UnboundedReceiver<Event>)> {
     let repo = ctx.repo.get()?;
-    let monitor = FileMonitor::new_with_sentinel(
+    let monitor = FileMonitor::new(
         &repo,
         gix::notify::Options {
             watch_pool: Some(Default::default()),
@@ -61,7 +61,6 @@ pub fn spawn(ctx: &Context) -> Result<(FileMonitorHandle, mpsc::UnboundedReceive
         },
         |_| Ok(Default::default()),
         active_worktree_filter,
-        false,
     )?;
     let (out, events) = mpsc::unbounded_channel();
     let mut state = State::new(&repo, out.clone())?;
@@ -141,9 +140,12 @@ impl State {
                 Err(err) => tracing::debug!(%err, "could not resolve watched HEAD"),
             }
         }
-        if changes.layout || changes.configuration || outcome.primary.is_some() {
-            // The shared monitor installs the current storage path as its first additional watch.
-            if let Some(watch) = monitor.options().additional_paths.first()
+        if outcome.additional_invalidations.contains(&REFRESH) {
+            if let Some(watch) = monitor
+                .options()
+                .additional_paths
+                .iter()
+                .find(|watch| watch.id == REFRESH)
                 && self.sentinel != watch.path
             {
                 self.sentinel.clone_from(&watch.path);

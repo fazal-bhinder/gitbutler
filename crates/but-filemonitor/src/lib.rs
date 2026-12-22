@@ -9,7 +9,9 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gix::{
-    notify::{Changes, InvalidationPath, Outcome, RepositoryMonitor, plumbing::WatchPool},
+    notify::{
+        Changes, InvalidationId, InvalidationPath, Outcome, RepositoryMonitor, plumbing::WatchPool,
+    },
     status::{
         WorktreeStatusHandle,
         monitor::{Options, Refresh},
@@ -20,6 +22,9 @@ use tokio::sync::{mpsc, oneshot};
 mod events;
 
 pub use events::{Checkout, Event, FileMonitorHandle, GitChanges, spawn};
+
+/// GitButler metadata or the selection of active worktrees may have changed.
+pub const REFRESH: InvalidationId = InvalidationId(1);
 
 /// A checkout's identity across changes to its Git directory.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -71,7 +76,6 @@ pub struct FileMonitor<F> {
     open_at: PathBuf,
     open_options: gix::open::Options,
     status_options: fn(&gix::Repository) -> Result<Options>,
-    sentinel_references: bool,
     status: HashMap<CheckoutId, WorktreeStatusHandle>,
     checkouts: HashSet<CheckoutId>,
     status_retries: HashMap<CheckoutId, Instant>,
@@ -118,20 +122,9 @@ where
         repo: &gix::Repository,
         notifications: gix::notify::Options,
         status_options: fn(&gix::Repository) -> Result<Options>,
-        selector: F,
-    ) -> Result<Self> {
-        Self::new_with_sentinel(repo, notifications, status_options, selector, true)
-    }
-
-    fn new_with_sentinel(
-        repo: &gix::Repository,
-        notifications: gix::notify::Options,
-        status_options: fn(&gix::Repository) -> Result<Options>,
         mut selector: F,
-        sentinel_references: bool,
     ) -> Result<Self> {
-        let options =
-            repository_options(repo, selector(repo)?, notifications, sentinel_references)?;
+        let options = repository_options(repo, selector(repo)?, notifications)?;
         let repository = repo.monitor(options)?;
         let layout = repository.layout();
         Ok(Self {
@@ -140,7 +133,7 @@ where
             selector,
             open_options: repo.open_options().clone_without_trust(),
             status_options,
-            sentinel_references,
+
             status: HashMap::new(),
             checkouts: HashSet::new(),
             status_retries: HashMap::new(),
@@ -261,7 +254,9 @@ where
             self.reconcile = true;
             self.retry = None;
         }
-        self.reconcile |= outcome.changes.configuration || outcome.changes.layout;
+        self.reconcile |= outcome.changes.configuration
+            || outcome.changes.layout
+            || outcome.additional_invalidations.contains(&REFRESH);
         self.status.retain(|_, handle| !handle.is_closed());
         drop(removals);
 
@@ -310,12 +305,7 @@ where
         {
             let prepared = (|| -> Result<()> {
                 let repo = reopened.insert(open()?);
-                let options = repository_options(
-                    repo,
-                    (self.selector)(repo)?,
-                    Default::default(),
-                    self.sentinel_references,
-                )?;
+                let options = repository_options(repo, (self.selector)(repo)?, Default::default())?;
                 self.repository
                     .update_subscriptions(options.worktree_filter, options.additional_paths)?;
                 Ok(())
@@ -418,7 +408,6 @@ fn repository_options(
     repo: &gix::Repository,
     mut worktree_filter: Option<Vec<PathBuf>>,
     options: gix::notify::Options,
-    sentinel_references: bool,
 ) -> Result<gix::notify::Options> {
     let sentinel = but_project_handle::REFRESH_SENTINEL_FILE;
     if let Some(paths) = &mut worktree_filter {
@@ -429,12 +418,9 @@ fn repository_options(
         all_worktrees: true,
         worktree_filter,
         additional_paths: vec![InvalidationPath {
+            id: REFRESH,
             path: but_project_handle::gitbutler_storage_path(repo)?.join(sentinel),
-            changes: Changes {
-                references: sentinel_references,
-                layout: true,
-                ..Changes::default()
-            },
+            changes: Changes::default(),
         }],
         ..options
     })

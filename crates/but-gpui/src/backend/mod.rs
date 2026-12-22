@@ -1220,33 +1220,14 @@ fn refreshed_changes(
     previous: &[FileChange],
     reusable: &HashMap<&bstr::BStr, &FileChange>,
 ) -> Result<but_core::WorktreeChanges> {
-    use gix::status::{Item, index_worktree, monitor::Change};
-
-    fn source(item: &Item) -> Option<&bstr::BStr> {
-        match item {
-            Item::TreeIndex(gix::diff::index::Change::Rewrite {
-                source_location, ..
-            }) => Some(source_location.as_ref()),
-            Item::IndexWorktree(index_worktree::Item::Rewrite { source, .. }) => {
-                Some(source.rela_path())
-            }
-            _ => None,
-        }
-    }
-
-    let mut paths = HashSet::new();
-    for change in refresh.changes() {
-        let item = match change {
-            Change::Addition(item) | Change::Deletion(item) => item,
-            Change::Modification { previous, .. } => previous,
-        };
-        paths.insert(item.location());
-        paths.extend(source(item));
-    }
+    let mut paths: HashSet<_> = refresh
+        .changes()
+        .flat_map(gix::status::monitor::Change::locations)
+        .collect();
     // A rename can be continued, reversed, or split across HEAD, index and
     // worktree. Keep the entire chain together, including a recreated source.
     for item in refresh.snapshot().iter().flatten() {
-        if let Some(from) = source(item) {
+        if let Some(from) = item.source_location() {
             paths.extend([from, item.location()]);
         }
     }

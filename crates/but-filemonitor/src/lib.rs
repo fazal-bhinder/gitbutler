@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use but_ctx::{Context, ThreadSafeContext};
 use but_project_handle::{REFRESH_SENTINEL_FILE, process_sentinel_token};
 use gix::{
@@ -19,7 +19,7 @@ use gix::{
         Changes, InvalidationPath, Options, Outcome, RepositoryMonitor, Scope, WorktreeChange,
     },
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// The checkout whose state needs to be refreshed.
 #[derive(Debug)]
@@ -51,18 +51,7 @@ pub struct GitChanges {
 
 /// Drop this handle to stop watching.
 pub struct FileMonitorHandle {
-    wake: mpsc::Sender<()>,
-}
-
-impl FileMonitorHandle {
-    /// Service pending notifications and recheck HEAD, FETCH_HEAD and the refresh sentinel.
-    /// This queues a check without waiting for event delivery.
-    pub fn flush(&self) -> Result<()> {
-        match self.wake.try_send(()) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(())) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(())) => Err(anyhow!("file monitor stopped")),
-        }
-    }
+    _stop: oneshot::Sender<()>,
 }
 
 /// Watch the primary checkout and its active linked worktrees on the current Tokio runtime.
@@ -72,10 +61,9 @@ pub fn spawn(ctx: &Context) -> Result<(FileMonitorHandle, mpsc::UnboundedReceive
     let (out, events) = mpsc::unbounded_channel();
     let checkout = Arc::new(ctx.workdir_or_gitdir()?);
     let (mut monitor, state) = prepare(ctx, out)?;
-    let (wake, mut wake_rx) = mpsc::channel(1);
+    let (stop, mut stopped) = oneshot::channel();
     tokio::spawn(async move {
         let mut state = state;
-        let mut flush = false;
         loop {
             let checkout = checkout.clone();
             let result = monitor
@@ -83,7 +71,7 @@ pub fn spawn(ctx: &Context) -> Result<(FileMonitorHandle, mpsc::UnboundedReceive
                     Instant::now(),
                     move || gix::open(checkout.as_path()),
                     move |monitor, outcome| {
-                        state.publish(monitor, outcome, flush);
+                        state.publish(monitor, outcome);
                         state
                     },
                 )
@@ -98,18 +86,13 @@ pub fn spawn(ctx: &Context) -> Result<(FileMonitorHandle, mpsc::UnboundedReceive
                     return;
                 }
             }
-            flush = tokio::select! {
+            tokio::select! {
                 // Batch worktree events before downstream status computations.
                 _ = async {
                     monitor.ready_async().await;
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                } => false,
-                wake = wake_rx.recv() => {
-                    if wake.is_none() {
-                        break;
-                    }
-                    true
-                }
+                } => {}
+                _ = &mut stopped => break,
                 _ = state.out.closed() => break,
             };
         }
@@ -117,7 +100,7 @@ pub fn spawn(ctx: &Context) -> Result<(FileMonitorHandle, mpsc::UnboundedReceive
             tracing::warn!(%err, "could not shut down file monitor");
         }
     });
-    Ok((FileMonitorHandle { wake }, events))
+    Ok((FileMonitorHandle { _stop: stop }, events))
 }
 
 fn prepare(ctx: &Context, out: mpsc::UnboundedSender<Event>) -> Result<(RepositoryMonitor, State)> {
@@ -161,7 +144,7 @@ struct State {
 }
 
 impl State {
-    fn publish(&mut self, monitor: &mut RepositoryMonitor, outcome: Outcome, flush: bool) {
+    fn publish(&mut self, monitor: &mut RepositoryMonitor, outcome: Outcome) {
         for err in outcome.errors {
             tracing::warn!(%err, "repository watch error");
         }
@@ -174,7 +157,7 @@ impl State {
             workspace: changes.references || outcome.primary.is_some(),
             ..Default::default()
         };
-        if flush || git.workspace {
+        if git.workspace {
             let fetch = stamp(&monitor.layout().git_dir.join("FETCH_HEAD"));
             git.fetch = fetch.is_some() && self.fetch_stamp != fetch;
             self.fetch_stamp = fetch;
@@ -191,17 +174,13 @@ impl State {
                 Err(err) => tracing::debug!(%err, "could not resolve watched HEAD"),
             }
         }
-        let mut refresh_selection = changes.layout || outcome.primary.is_some();
-        if flush || refresh_selection {
+        if changes.layout || outcome.primary.is_some() {
             let sentinel = stamp(&self.sentinel);
-            let changed = self.sentinel_stamp != sentinel;
-            git.workspace |= changed
+            git.workspace |= self.sentinel_stamp != sentinel
                 && fs::read_to_string(&self.sentinel)
                     .map_or(true, |contents| contents.trim() != process_sentinel_token());
             self.sentinel_stamp = sentinel;
-            refresh_selection |= changed;
-        }
-        if refresh_selection {
+
             let update = linked_git_dirs(
                 monitor.layout().common_dir.as_path(),
                 &self.ctx.clone().into_thread_local(),

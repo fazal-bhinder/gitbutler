@@ -17,9 +17,14 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
         let (out, mut events) = mpsc::unbounded_channel();
         let (mut monitor, mut state) = prepare(&ctx, out)?;
 
+        let outcome = |changes| Outcome {
+            changes,
+            ..Default::default()
+        };
+        let sentinel_change = monitor.options().additional_paths[0].changes.clone();
         invoke_bash_at_dir("git worktree add ../linked", &main);
         fs::write(&state.sentinel, "external process")?;
-        state.publish(&mut monitor, Outcome::default(), true);
+        state.publish(&mut monitor, outcome(sentinel_change.clone()));
         let registration = monitor.layout().common_dir.join("worktrees/linked");
         assert_eq!(
             monitor.options().worktree_filter.as_deref(),
@@ -37,7 +42,13 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
             "git switch -c next && git commit --allow-empty -m second && git fetch . next",
             &main,
         );
-        state.publish(&mut monitor, Outcome::default(), true);
+        state.publish(
+            &mut monitor,
+            outcome(Changes {
+                references: true,
+                ..Default::default()
+            }),
+        );
         let Event::Git(git) = events.try_recv()? else {
             anyhow::bail!("expected a metadata refresh");
         };
@@ -46,7 +57,7 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
 
         ctx.set_worktree_archived("linked".into(), true)?;
         but_project_handle::write_refresh_sentinel(&ctx.project_data_dir);
-        state.publish(&mut monitor, Outcome::default(), true);
+        state.publish(&mut monitor, outcome(sentinel_change));
         assert_eq!(
             monitor.options().worktree_filter.as_deref(),
             Some([].as_slice())
@@ -81,7 +92,7 @@ fn linked_checkout_events_use_the_registration_and_invalidation_scope() -> Resul
                 }],
                 ..Default::default()
             };
-            state.publish(&mut monitor, outcome, false);
+            state.publish(&mut monitor, outcome);
         };
         for kind in [
             WorktreeChange::Added,

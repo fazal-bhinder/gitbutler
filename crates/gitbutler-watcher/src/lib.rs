@@ -18,7 +18,7 @@ mod handler;
 
 pub struct WatcherHandle {
     /// Keeps the repository monitor alive.
-    file_monitor: FileMonitorHandle,
+    _file_monitor: FileMonitorHandle,
     /// A way to tell the async event-dispatch task to stop.
     cancellation_token: CancellationToken,
 }
@@ -26,12 +26,6 @@ pub struct WatcherHandle {
 impl Drop for WatcherHandle {
     fn drop(&mut self) {
         self.cancellation_token.cancel();
-    }
-}
-
-impl WatcherHandle {
-    pub fn flush(&self) -> Result<()> {
-        self.file_monitor.flush()
     }
 }
 
@@ -48,7 +42,7 @@ pub fn watch_in_background(
 
     let cancellation_token = CancellationToken::new();
     let handle = WatcherHandle {
-        file_monitor,
+        _file_monitor: file_monitor,
         cancellation_token: cancellation_token.clone(),
     };
     tokio::spawn(async move {

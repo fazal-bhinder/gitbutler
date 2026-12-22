@@ -93,7 +93,7 @@ pub(crate) mod state {
         /// The id of the project displayed by the window.
         project_id: ProjectHandleOrLegacyProjectId,
         /// The watcher of the currently active project.
-        watcher: gitbutler_watcher::WatcherHandle,
+        _watcher: gitbutler_watcher::WatcherHandle,
         /// An active lock to signal that the entire project is locked for the Window this state belongs to.
         /// Let's make it optional while it's only in our own way, while aiming for making that reasonably well working.
         exclusive_access: Option<but_core::sync::LockFile>,
@@ -175,7 +175,7 @@ pub(crate) mod state {
                 window.to_owned(),
                 State {
                     project_id: ctx.legacy_project.id.clone(),
-                    watcher,
+                    _watcher: watcher,
                     exclusive_access,
                 },
             );
@@ -185,16 +185,6 @@ pub(crate) mod state {
             } else {
                 ProjectAccessMode::Shared
             })
-        }
-
-        /// Service pending filesystem notifications when the window regains focus.
-        pub fn flush(&self, window: &WindowLabelRef) -> Result<()> {
-            let state_by_label = self.state.lock();
-            if let Some(state) = state_by_label.get(window) {
-                state.watcher.flush()?;
-            }
-
-            Ok(())
         }
 
         /// Remove the state associated with `window`, typically upon its destruction.

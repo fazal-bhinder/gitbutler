@@ -1,0 +1,131 @@
+//! Exercise GitButler's policy with synchronous gix outcomes, without starting native watches.
+use but_testsupport::{invoke_bash_at_dir, isolated_app_data_dir};
+use gix::notify::WorktreeChanges;
+
+use super::*;
+
+#[test]
+fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Result<()> {
+    isolated_app_data_dir(|| {
+        let tmp = tempfile::tempdir()?;
+        invoke_bash_at_dir(
+            "git init main && cd main && git commit --allow-empty -m init",
+            tmp.path(),
+        );
+        let main = tmp.path().join("main");
+        let ctx = Context::open(&main)?;
+        let (out, mut events) = mpsc::unbounded_channel();
+        let (mut monitor, mut state) = prepare(&ctx, out)?;
+
+        invoke_bash_at_dir("git worktree add ../linked", &main);
+        fs::write(&state.sentinel, "external process")?;
+        state.publish(&mut monitor, Outcome::default(), true);
+        let registration = monitor.layout().common_dir.join("worktrees/linked");
+        assert_eq!(
+            monitor.options().worktree_filter.as_deref(),
+            Some([registration].as_slice())
+        );
+        assert!(matches!(
+            events.try_recv()?,
+            Event::Git(GitChanges {
+                workspace: true,
+                ..
+            })
+        ));
+
+        invoke_bash_at_dir(
+            "git switch -c next && git commit --allow-empty -m second && git fetch . next",
+            &main,
+        );
+        state.publish(&mut monitor, Outcome::default(), true);
+        let Event::Git(git) = events.try_recv()? else {
+            anyhow::bail!("expected a metadata refresh");
+        };
+        assert!(git.head && git.fetch);
+        assert_eq!(git.head_commit, Some(gix::open(&main)?.head_id()?.detach()));
+
+        ctx.set_worktree_archived("linked".into(), true)?;
+        but_project_handle::write_refresh_sentinel(&ctx.project_data_dir);
+        state.publish(&mut monitor, Outcome::default(), true);
+        assert_eq!(
+            monitor.options().worktree_filter.as_deref(),
+            Some([].as_slice())
+        );
+        assert!(
+            events.is_empty(),
+            "own sentinel writes only update subscriptions"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn linked_checkout_events_use_the_registration_and_invalidation_scope() -> Result<()> {
+    isolated_app_data_dir(|| {
+        let tmp = tempfile::tempdir()?;
+        invoke_bash_at_dir(
+            "git init main && cd main && git commit --allow-empty -m init",
+            tmp.path(),
+        );
+        let main = tmp.path().join("main");
+        let ctx = Context::open(&main)?;
+        let (out, mut events) = mpsc::unbounded_channel();
+        let (mut monitor, mut state) = prepare(&ctx, out)?;
+        let mut publish = |kind| {
+            let outcome = Outcome {
+                other_worktrees: vec![WorktreeChanges {
+                    registration: Some("linked".into()),
+                    git_dir: main.join(".git/worktrees/linked"),
+                    worktree: tmp.path().join("moved"),
+                    kind,
+                }],
+                ..Default::default()
+            };
+            state.publish(&mut monitor, outcome, false);
+        };
+        for kind in [
+            WorktreeChange::Added,
+            WorktreeChange::Moved {
+                previous_worktree: tmp.path().join("linked"),
+            },
+        ] {
+            publish(kind);
+            assert!(matches!(
+                events.try_recv()?,
+                Event::Git(GitChanges {
+                    workspace: true,
+                    ..
+                })
+            ));
+            assert!(
+                matches!(events.try_recv()?, Event::Worktree(Checkout::Linked(name), paths) if name == "linked" && paths.is_empty())
+            );
+        }
+        publish(WorktreeChange::Changed(Changes::worktree_paths(["file"])));
+        assert!(
+            matches!(events.try_recv()?, Event::Worktree(Checkout::Linked(name), paths) if name == "linked" && paths == [Path::new("file")])
+        );
+        publish(WorktreeChange::Changed(Changes::index()));
+        assert!(
+            matches!(events.try_recv()?, Event::Worktree(Checkout::Linked(name), paths) if name == "linked" && paths.is_empty())
+        );
+        for kind in [
+            WorktreeChange::Changed(Changes {
+                references: true,
+                ..Default::default()
+            }),
+            WorktreeChange::Removed,
+        ] {
+            publish(kind);
+            assert!(matches!(
+                events.try_recv()?,
+                Event::Git(GitChanges {
+                    workspace: true,
+                    ..
+                })
+            ));
+            assert!(events.is_empty());
+        }
+        Ok(())
+    })
+}

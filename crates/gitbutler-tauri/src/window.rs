@@ -164,17 +164,10 @@ pub(crate) mod state {
             }
             let exclusive_access = ctx.try_exclusive_access().ok();
             let handler = handler_from_app(&self.app_handle)?;
-            let worktree_dir = ctx.workdir_or_fail()?;
-            let watch_mode = gitbutler_watcher::WatchMode::from_env_or_settings(
-                &app_settings.get()?.feature_flags.watch_mode,
-                |key| std::env::var(key).ok(),
-            );
             let watcher = gitbutler_watcher::watch_in_background(
                 handler,
-                worktree_dir,
                 ctx.legacy_project.id.clone(),
                 app_settings.clone(),
-                watch_mode,
             )?;
 
             let has_exclusive_access = exclusive_access.is_some();
@@ -194,8 +187,7 @@ pub(crate) mod state {
             })
         }
 
-        /// Flush file-monitor watcher events once the windows regains focus for it to respond instantly
-        /// instead of according to the tick-rate.
+        /// Service pending filesystem notifications when the window regains focus.
         pub fn flush(&self, window: &WindowLabelRef) -> Result<()> {
             let state_by_label = self.state.lock();
             if let Some(state) = state_by_label.get(window) {

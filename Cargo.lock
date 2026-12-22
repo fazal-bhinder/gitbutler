@@ -1637,6 +1637,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "but-filemonitor"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "but-ctx",
+ "but-project-handle",
+ "but-testsupport",
+ "gix",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "but-forge"
 version = "0.0.0"
 dependencies = [
@@ -1772,6 +1786,7 @@ dependencies = [
  "but-core",
  "but-ctx",
  "but-error",
+ "but-filemonitor",
  "but-forge",
  "but-forge-storage",
  "but-github",
@@ -1794,7 +1809,6 @@ dependencies = [
  "deltoids",
  "embed-resource",
  "futures",
- "gitbutler-filemonitor",
  "gitbutler-operating-modes",
  "gitbutler-project",
  "gitbutler-repo",
@@ -5142,13 +5156,12 @@ dependencies = [
  "but-core",
  "but-ctx",
  "but-db",
+ "but-filemonitor",
  "but-graph",
  "but-hunk-assignment",
  "but-hunk-dependency",
- "but-project-handle",
  "but-settings",
  "but-testsupport",
- "gitbutler-filemonitor",
  "gitbutler-operating-modes",
  "gix",
  "serde-error",

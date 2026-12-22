@@ -72,6 +72,10 @@ pub enum StatusRefresh {
 /// continues while status consumers are hidden; status refreshes run only on request.
 pub struct FileMonitor<F> {
     repository: RepositoryMonitor,
+    state: Project<F>,
+}
+
+struct Project<F> {
     selector: F,
     open_at: PathBuf,
     open_options: gix::open::Options,
@@ -86,28 +90,6 @@ pub struct FileMonitor<F> {
 struct SubscriptionRetry {
     at: Instant,
     block_service: bool,
-}
-
-// Cancellation while waiting for events must not join native watcher threads on the executor.
-struct IdleMonitor<F: Send + 'static> {
-    monitor: Option<FileMonitor<F>>,
-    runtime: tokio::runtime::Handle,
-}
-
-impl<F: Send + 'static> Drop for IdleMonitor<F> {
-    fn drop(&mut self) {
-        if let Some(monitor) = self.monitor.take() {
-            self.runtime.spawn_blocking(move || monitor.shutdown());
-        }
-    }
-}
-
-impl<F> FileMonitor<F> {
-    fn shutdown(self) {
-        let pool = self.repository.options().watch_pool.clone();
-        let _removals = pool.as_ref().map(WatchPool::defer_removals);
-        drop(self);
-    }
 }
 
 impl<F> FileMonitor<F>
@@ -127,19 +109,18 @@ where
         let options = repository_options(repo, selector(repo)?, notifications)?;
         let repository = repo.monitor(options)?;
         let layout = repository.layout();
-        Ok(Self {
+        let state = Project {
             open_at: layout.worktree.as_ref().unwrap_or(&layout.git_dir).clone(),
-            repository,
             selector,
             open_options: repo.open_options().clone_without_trust(),
             status_options,
-
             status: HashMap::new(),
             checkouts: HashSet::new(),
             status_retries: HashMap::new(),
             reconcile: false,
             retry: None,
-        })
+        };
+        Ok(Self { repository, state })
     }
 
     /// Drive native notifications and application requests until every sender is dropped.
@@ -163,37 +144,29 @@ where
     async fn run_with<T: Send + 'static>(
         self,
         mut requests: mpsc::UnboundedReceiver<Request>,
-        mut process: impl FnMut(&RepositoryMonitor, Outcome) -> T + Send + 'static,
+        process: impl FnMut(&RepositoryMonitor, Outcome) -> T + Send + 'static,
         mut on_change: impl FnMut(T),
         mut on_status_retry: impl FnMut(CheckoutId),
         debounce: Duration,
     ) -> Result<()> {
-        let mut idle = IdleMonitor {
-            monitor: Some(self),
-            runtime: tokio::runtime::Handle::current(),
-        };
+        let mut idle = self.repository.into_async((self.state, process));
         let mut request = None;
         loop {
-            let (next, next_process, outcome, reply) = tokio::task::spawn_blocking(move || {
-                let monitor = idle.monitor.as_mut().expect("worker owns the monitor");
-                let (outcome, reply) = monitor.service(request);
-                let outcome = process(&monitor.repository, outcome);
-                (idle, process, outcome, reply)
-            })
-            .await
-            .context("servicing GitButler's repository monitor")?;
+            let (next, (outcome, reply)) = idle
+                .with_blocking(move |repository, (state, process)| {
+                    let (outcome, reply) = state.service(repository, request);
+                    (process(repository, outcome), reply)
+                })
+                .await
+                .context("servicing GitButler's repository monitor")?;
             idle = next;
-            process = next_process;
             on_change(outcome);
             if let Some((response, result)) = reply {
                 response.send(result).ok();
             }
-            let monitor = idle.monitor.as_mut().expect("worker returned the monitor");
+            let state = &idle.state().0;
             request = None;
-            if monitor.reconcile
-                && monitor.retry.is_none()
-                && !monitor.repository.is_primary_missing()
-            {
+            if state.reconcile && state.retry.is_none() && !idle.monitor().is_primary_missing() {
                 continue;
             }
             tokio::select! {
@@ -201,10 +174,10 @@ where
                     Some(next) => request = Some(next),
                     None => break,
                 },
-                _ = wait_until(monitor.retry.as_ref().map(|retry| retry.at)) => {},
-                _ = wait_until(monitor.status_retries.values().copied().min()) => {
+                _ = wait_until(state.retry.as_ref().map(|retry| retry.at)) => {},
+                _ = wait_until(state.status_retries.values().copied().min()) => {
                     let now = Instant::now();
-                    monitor.status_retries.retain(|checkout, at| {
+                    idle.state_mut().0.status_retries.retain(|checkout, at| {
                         if *at > now {
                             return true;
                         }
@@ -213,27 +186,33 @@ where
                     });
                 }
                 _ = async {
-                    monitor.repository.ready_with_status_async(monitor.status.values()).await;
+                    idle.monitor().ready_with_status_async(state.status.values()).await;
                     if !debounce.is_zero() {
                         tokio::time::sleep(debounce).await;
                     }
-                }, if !monitor.blocked() => {},
+                }, if !state.blocked() => {},
             }
         }
-        if let Some(monitor) = idle.monitor.take() {
-            tokio::task::spawn_blocking(move || monitor.shutdown())
-                .await
-                .context("shutting down GitButler's repository monitor")?;
-        }
-        Ok(())
+        idle.shutdown()
+            .await
+            .context("shutting down GitButler's repository monitor")
     }
+}
 
+impl<F> Project<F>
+where
+    F: FnMut(&gix::Repository) -> Result<Option<Vec<PathBuf>>>,
+{
     fn blocked(&self) -> bool {
         self.retry.as_ref().is_some_and(|retry| retry.block_service)
     }
 
-    fn service(&mut self, request: Option<Request>) -> (Outcome, Option<Reply>) {
-        let pool = self.repository.options().watch_pool.clone();
+    fn service(
+        &mut self,
+        repository: &mut RepositoryMonitor,
+        request: Option<Request>,
+    ) -> (Outcome, Option<Reply>) {
+        let pool = repository.options().watch_pool.clone();
         let removals = pool.as_ref().map(WatchPool::defer_removals);
         match &request {
             Some(Request::SetCheckouts(selected)) => {
@@ -248,7 +227,7 @@ where
             }
             _ => {}
         }
-        let mut outcome = self.service_repository();
+        let mut outcome = self.service_repository(repository);
         if outcome.primary.is_some() {
             self.status_retries.clear();
             self.reconcile = true;
@@ -267,9 +246,9 @@ where
         }) = request
             && !response.is_closed()
         {
-            let result = self.snapshot(&checkout, refresh, &response);
+            let result = self.snapshot(repository, &checkout, refresh, &response);
             self.status_retries.remove(&checkout);
-            if result.is_err() && !self.repository.is_primary_missing() {
+            if result.is_err() && !repository.is_primary_missing() {
                 // Failures opening a checkout or reading its options predate a Gix handle.
                 let now = Instant::now();
                 let at = self
@@ -283,21 +262,21 @@ where
                             .map(|failure| failure.retry_at)
                     })
                     .filter(|at| *at > now)
-                    .unwrap_or(now + self.repository.options().retry_interval);
+                    .unwrap_or(now + repository.options().retry_interval);
                 self.status_retries.insert(checkout, at);
             }
-            outcome.coverage = self.repository.coverage_with_status(self.status.values());
+            outcome.coverage = repository.coverage_with_status(self.status.values());
             return (outcome, Some((response, result)));
         }
         (outcome, None)
     }
 
-    fn service_repository(&mut self) -> Outcome {
+    fn service_repository(&mut self, repository: &mut RepositoryMonitor) -> Outcome {
         let open = || gix::open_opts(&self.open_at, self.open_options.clone_without_trust());
         let mut reopened = None;
         let mut error = None;
         if self.reconcile
-            && !self.repository.is_primary_missing()
+            && !repository.is_primary_missing()
             && self
                 .retry
                 .as_ref()
@@ -306,7 +285,7 @@ where
             let prepared = (|| -> Result<()> {
                 let repo = reopened.insert(open()?);
                 let options = repository_options(repo, (self.selector)(repo)?, Default::default())?;
-                self.repository
+                repository
                     .update_subscriptions(options.worktree_filter, options.additional_paths)?;
                 Ok(())
             })();
@@ -318,7 +297,7 @@ where
                 Err(err) => {
                     error = Some(gix::Error::from_boxed(err.into_boxed_dyn_error()));
                     self.retry = Some(SubscriptionRetry {
-                        at: Instant::now() + self.repository.options().retry_interval,
+                        at: Instant::now() + repository.options().retry_interval,
                         // A missing repository needs native service to rediscover it. A failed
                         // selection must not open an index that may have been archived.
                         block_service: reopened.is_some(),
@@ -328,11 +307,11 @@ where
         }
         let mut outcome = if self.blocked() {
             Outcome {
-                coverage: self.repository.coverage_with_status(self.status.values()),
+                coverage: repository.coverage_with_status(self.status.values()),
                 ..Outcome::default()
             }
         } else {
-            self.repository.service_with_status(
+            repository.service_with_status(
                 Instant::now(),
                 || reopened.take().map_or_else(open, Ok),
                 self.status.values_mut(),
@@ -344,6 +323,7 @@ where
 
     fn snapshot(
         &mut self,
+        repository: &RepositoryMonitor,
         checkout: &CheckoutId,
         refresh: StatusRefresh,
         response: &oneshot::Sender<StatusResult>,
@@ -363,7 +343,7 @@ where
             }
         }
         anyhow::ensure!(
-            !self.repository.is_primary_missing(),
+            !repository.is_primary_missing(),
             "the primary Git directory is missing"
         );
         anyhow::ensure!(
@@ -371,13 +351,12 @@ where
             "status refresh waits for subscription selection to recover"
         );
         let layout = match checkout {
-            CheckoutId::Primary => self.repository.layout(),
-            CheckoutId::Linked(id) => self
-                .repository
+            CheckoutId::Primary => repository.layout(),
+            CheckoutId::Linked(id) => repository
                 .worktree_by_id(Some(id.as_ref()))?
                 .with_context(|| format!("linked worktree {id:?} is not monitored"))?,
         };
-        let repo = self.repository.open_worktree(&layout.git_dir)?;
+        let repo = repository.open_worktree(&layout.git_dir)?;
         let options = (self.status_options)(&repo)?;
         let handle = match self.status.entry(checkout.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -386,7 +365,7 @@ where
                 handle
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(self.repository.worktree_status(&repo, options)?)
+                entry.insert(repository.worktree_status(&repo, options)?)
             }
         };
         let result = handle.refresh(&repo, || response.is_closed())?;

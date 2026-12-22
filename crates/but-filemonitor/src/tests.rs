@@ -35,7 +35,10 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
         };
         invoke_bash_at_dir("git worktree add ../linked", &main);
         fs::write(&state.sentinel, "external process")?;
-        monitor.service(Some(Request::ReconcileSubscriptions));
+        monitor.state.service(
+            &mut monitor.repository,
+            Some(Request::ReconcileSubscriptions),
+        );
         state.publish(&monitor.repository, sentinel_change());
         let registration = monitor
             .repository
@@ -73,7 +76,10 @@ fn refresh_updates_active_worktrees_and_distinguishes_external_writes() -> Resul
 
         ctx.set_worktree_archived("linked".into(), true)?;
         but_project_handle::write_refresh_sentinel(&ctx.project_data_dir);
-        monitor.service(Some(Request::ReconcileSubscriptions));
+        monitor.state.service(
+            &mut monitor.repository,
+            Some(Request::ReconcileSubscriptions),
+        );
         state.publish(&monitor.repository, sentinel_change());
         assert_eq!(
             monitor.repository.options().worktree_filter.as_deref(),
